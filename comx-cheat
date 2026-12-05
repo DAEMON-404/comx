@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# comx-cheat — animated guided-view comic reader: keys, flags, bookmarks.
+# Usage: comx-cheat            full card
+#        comx-cheat keys       everything you press while reading
+#        comx-cheat flags      command line, reading order, motion-comic mode
+#        comx-cheat places     saved places, the cache, disk
+#        comx-cheat books      the zbook/zathura side: EPUB and static panels
+#        comx-cheat --help     usage
+set -uo pipefail
+
+# ── Rose Pine palette — tty-gated: plain text when piped or NO_COLOR ──
+if [[ -n "${NO_COLOR:-}" || ! -t 1 ]]; then
+  PINE='' IRIS='' FOAM='' GOLD='' LOVE='' TEXT='' SUBTLE='' ROSE='' B='' R=''
+else
+  PINE=$'\033[38;2;49;116;143m'   IRIS=$'\033[38;2;196;167;231m'
+  FOAM=$'\033[38;2;156;207;216m'   GOLD=$'\033[38;2;246;193;119m'
+  LOVE=$'\033[38;2;235;111;146m'   TEXT=$'\033[38;2;224;222;244m'
+  SUBTLE=$'\033[38;2;144;140;170m' ROSE=$'\033[38;2;235;188;186m'
+  B=$'\033[1m' R=$'\033[0m'
+fi
+
+usage() {
+  printf "%s\n" \
+    "comx-cheat — quick comx reference card (Rose Pine)" \
+    "" \
+    "usage: comx-cheat [section ...]" \
+    "  keys, k        everything you press while reading" \
+    "  flags, f       command line: reading order, autoplay, drift" \
+    "  places, p      saved places, the unpacked cache, disk" \
+    "  books, b       the zbook side: EPUB in zathura, static panel PDFs" \
+    "  all            the full card (also the default with no arguments)" \
+    "" \
+    "plain text when piped; NO_COLOR respected."
+}
+
+rule() {
+  printf " ${PINE}────────${FOAM}────────${IRIS}────────${ROSE}────────${GOLD}────────${R}\n"
+}
+
+_RFX_LIB="$(cd -- "$(dirname -- "$0")" && pwd)/ricefx.sh"
+# shellcheck source=/dev/null
+[ -r "$_RFX_LIB" ] && . "$_RFX_LIB"
+if ! command -v rfx_banner >/dev/null 2>&1; then
+  rfx_banner() { printf '%s\n' "$@"; }
+fi
+
+banner() {
+  printf "\n"
+  rfx_banner " █▀▀ █▀█ █▀▄▀█ ▀▄▀" " █▄▄ █▄█ █░▀░█ █░█"
+  printf " ${SUBTLE}❀ cheat sheet · sections: ${TEXT}keys flags places books${R}\n"
+  rule
+}
+
+# printf's %-38s pads by BYTES, so any key containing a multi-byte glyph
+# (·, Ctrl-…) lands its description a column early. ${#1} counts CHARACTERS
+# in a UTF-8 locale, so pad by hand with %*s.
+k() {
+  if ((${#1} > 38)); then
+    printf "   ${B}${FOAM}%s${R}\n      ${SUBTLE}↳${R} ${TEXT}%s${R}\n" "$1" "$2"
+  else
+    printf "   ${B}${FOAM}%s${R}%*s ${TEXT}%s${R}\n" "$1" "$((38 - ${#1}))" "" "$2"
+  fi
+}
+kd() {
+  if ((${#1} > 38)); then
+    printf "   ${B}${LOVE}%s${R}\n      ${SUBTLE}↳${R} ${TEXT}%s${R}\n" "$1" "$2"
+  else
+    printf "   ${B}${LOVE}%s${R}%*s ${TEXT}%s${R}\n" "$1" "$((38 - ${#1}))" "" "$2"
+  fi
+}
+code() { printf "   ${B}${FOAM}%s${R}\n" "$1"; }
+hdr()  { printf "\n ${B}${LOVE}%s${R}  ${SUBTLE}%s${R}\n" "$1" "$2"; }
+note() { printf "\n   ${SUBTLE}%s${R}\n" "$1"; }
+cont() { printf "   ${SUBTLE}%s${R}\n" "$1"; }
+
+keys_sec() {
+  hdr "󰄾 keys" "vim motions; the camera travels, only the current panel is lit"
+  k "h · l"                                "previous / next panel — the eased travel is the point"
+  k "j · k"                                "next / previous PAGE, skipping the rest of this one"
+  k "Ctrl-d · Ctrl-u"                      "ten pages forward / back"
+  k "0 · \$"                                "first / last panel of the page you are on"
+  k "gg · G"                               "first panel of the comic / very last panel"
+  k "30G"                                  "go to page 30. Bare : opens a prompt instead"
+  k "12l · 5j"                             "a count prefixes every motion, exactly like vim"
+  k "ma · 'a"                              "set mark a · jump to it. Marks are saved with your place"
+  k "?"                                    "key help, over the page — Esc or ? closes it"
+  k "o"                                    "pull back to the whole page, mask off — l dives back in"
+  k "a"                                    "autoplay on/off — hands-free motion comic"
+  k "+ / -"                                "autoplay dwell shorter / longer (0.5 s a press)"
+  k "d"                                    "drift on/off — a slow push-in while a panel is held"
+  k "r"                                    "flip reading order left-to-right ⇄ right-to-left, in place"
+  k "i"                                    "hide / show the page·panel readout"
+  k "f"                                    "fullscreen"
+  kd "q · ZZ · Esc"                        "quit — your place is written on the way out"
+  note "arrows, Space and Backspace still work. A pending count or operator shows"
+  cont "in the readout, so you can see the 12 in 12l before you commit to it."
+  note "page turns cross-fade instead of panning: a pan across the gutter between"
+  cont "two pages would be motion sickness, not storytelling."
+}
+
+flags_sec() {
+  hdr "󰘳 flags" "cbz · cbr · cb7 · cbt · or a folder of images"
+  code "comx ~/comics/Invincible-Compendium-v02.cbr"
+  k "comx FILE"                            "read it — first run unpacks and indexes, then it is instant"
+  k "-r, --rtl"                            "right-to-left panel order (manga)"
+  k "-a, --auto SEC"                       "motion comic: advance every SEC seconds"
+  k "-d, --drift"                          "Ken Burns push-in while each panel is held"
+  k "-s, --speed MS"                       "transition length, default 420 ms (try 250 for snappy)"
+  k "-p, --pages"                          "whole pages instead of panels, still animated between them"
+  k "--context"                            "dim the rest of the page to 20% instead of hiding it"
+  k "-w, --windowed"                       "windowed instead of fullscreen"
+  k "-R, --restart"                        "ignore the saved place, start from page one"
+  k "--index"                              "build the panel index and exit (warm it up before a read)"
+  note "panels are found by recursive XY-cut: the gutters that run clean across a"
+  cont "region split it, then each piece splits again. A splash page comes back as"
+  cont "one panel, and a page with no real gutters is shown whole rather than shredded."
+}
+
+places_sec() {
+  hdr "󰃀 places" "it remembers where you stopped, per comic"
+  k "(automatic)"                          "saved ~1 s after you stop moving, and again when you quit"
+  k "comx --places"                        "every comic and how far in you are"
+  k "comx FILE"                            "resumes there, and says so; finish one and it starts over"
+  k "comx -R FILE"                         "start from page one anyway"
+  note "the bookmark and the unpacked cache are keyed by the comic's CONTENT (size"
+  cont "+ a hash of the first MiB), not its path — so sorting a comic into a folder"
+  cont "or renaming it keeps both. Two copies of the same file share one cache."
+  note "on disk:"
+  k "~/.local/state/comx/places.json"      "the bookmarks — tiny, written atomically"
+  k "~/.cache/comx/"                       "unpacked pages + panel index (GBs: ~2 GB a compendium)"
+  kd "comx --clean"                        "drop the cache — bookmarks are KEPT; next open re-unpacks"
+}
+
+books_sec() {
+  hdr "󰂺 books" "comx animates comics; zbook is the quiet zathura side"
+  k "zbook book.epub"                      "EPUB/FB2/XPS/MOBI in zathura (MuPDF plugin, side-loaded)"
+  k "zbook comic.cbz"                      "panels as a static PDF — one panel per page, no animation"
+  k "zbook --pages comic.cbr"              "whole pages in zathura"
+  k "zbook --setup"                        "re-extract the MuPDF plugin after a libmupdf upgrade"
+  note "your PDFs still render through poppler: the MuPDF plugin lives in"
+  cont "~/.local/lib/zathura-books and is only passed to zathura for book formats."
+  cont "The 'filetype already registered: application/pdf' line IS that guard working."
+  note "never open a .cbr with plain zathura. Its cb plugin decodes RAR sequentially,"
+  cont "so reaching page N decodes 1..N — a 2 GB comic looks like a hang. comx and"
+  cont "zbook both unpack it themselves instead."
+}
+
+sections=()
+for arg in "$@"; do
+  case "$arg" in
+    keys|k|reading)        sections+=(keys) ;;
+    flags|f|cli|options)   sections+=(flags) ;;
+    places|p|resume|bookmarks) sections+=(places) ;;
+    books|b|zbook|epub)    sections+=(books) ;;
+    all)                   sections+=(all) ;;
+    -h|--help|help)        usage; exit 0 ;;
+    *)
+      printf "comx-cheat: unknown section: %s\n\n" "$arg" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+((${#sections[@]})) || sections=(all)
+
+banner
+for section in "${sections[@]}"; do
+  case "$section" in
+    keys)   keys_sec ;;
+    flags)  flags_sec ;;
+    places) places_sec ;;
+    books)  books_sec ;;
+    all)    keys_sec; flags_sec; places_sec; books_sec ;;
+  esac
+done
+printf "\n"

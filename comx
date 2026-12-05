@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""
+comx — animated guided-view comic reader.
+
+zathura shows a panel; comx *travels* to it. Each page is segmented into
+panels (the same recursive XY-cut zbook uses, reused directly from it), then a
+virtual camera pans and zooms from one panel to the next with an eased
+transition, the way ComiXology's Guided View reads on a phone.
+
+  comx comic.cbr            read it, panel by panel, animated
+  comx --rtl manga.cbz      right-to-left panel order
+  comx --auto 3             motion-comic mode: advance every 3 seconds
+  comx --drift              slow Ken Burns drift while a panel is held
+  comx --pages comic.cbz    whole pages, still animated between them
+  comx --places             where you left off in every comic
+  comx -R comic.cbr         ignore the saved place, start from page one
+  comx --index comic.cbr    just build the panel index and exit
+  comx --clean              drop cached pages and panel indexes
+
+vim keys   h l        previous / next panel      j k     previous / next page
+           C-u C-d    ten pages back / forward   0 $     first / last panel of page
+           gg G       first / last panel         30G     go to page 30  (: prompts)
+           12l        counts work on any motion  ma 'a   set / jump to mark a
+           o          pull back to whole page    ?       key help overlay
+           a  + -     autoplay · dwell           d       drift (slow push-in)
+           i          hide readout               r       flip reading order
+           f          fullscreen                 q ZZ    quit (place is saved)
+
+           arrows, Space and Backspace still work if you'd rather not think.
+
+Your place is saved as you read (page + panel, ~1s after you stop moving and
+again on quit) and restored next time. Finish a comic and it starts over.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "comx"
+ZBOOK = HOME / ".local" / "bin" / "zbook"
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")) / "comx"
+
+_P = {"love": "235;111;146", "gold": "246;193;119", "rose": "235;188;186",
+      "pine": "49;116;143", "foam": "156;207;216", "iris": "196;167;231",
+      "text": "224;222;244", "muted": "110;106;134"}
+HEX = {"base": "#191724", "surface": "#1f1d2e", "text": "#e0def4",
+       "gold": "#f6c177", "iris": "#c4a7e7", "foam": "#9ccfd8",
+       "muted": "#6e6a86", "love": "#eb6f92"}
+
+
+def c(name, s):
+    return s if not sys.stderr.isatty() else f"\033[38;2;{_P[name]}m{s}\033[0m"
+
+
+def say(s):
+    print(s, file=sys.stderr)
+
+
+def die(s):
+    say(f"{c('love', '✘')} {s}")
+    sys.exit(1)
+
+
+def term_width(default=80):
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except OSError:
+        return default
+
+
+def progress(done, total, label):
+    if not sys.stderr.isatty():
+        return
+    w = max(20, min(40, term_width() - len(label) - 24))
+    fill = int(w * done / max(1, total))
+    sys.stderr.write(f"\r  {c('iris', label)} {c('gold', '━' * fill)}"
+                     f"{c('muted', '━' * (w - fill))} {done}/{total}\033[K")
+    sys.stderr.flush()
+
+
+def progress_done():
+    if sys.stderr.isatty():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+
+def comic_id(src: Path, *extra):
+    """Identify a comic by its CONTENT, not its path: size plus a hash of the
+    first MiB. Sorting a comic into a folder then keeps both its unpacked
+    cache and your saved place, instead of silently starting over."""
+    h = hashlib.sha1()
+    try:
+        if src.is_dir():
+            h.update(str(src.resolve()).encode())
+        else:
+            h.update(str(src.stat().st_size).encode())
+            with open(src, "rb") as fh:
+                h.update(fh.read(1 << 20))
+    except OSError:
+        h.update(str(src).encode())
+    for e in extra:
+        h.update(str(e).encode())
+    return h.hexdigest()[:16]
+
+
+def place_key(src: Path):
+    return comic_id(src)
+
+
+def load_places():
+    try:
+        return json.loads((STATE / "places.json").read_text())
+    except Exception:
+        return {}
+
+
+def write_places(d):
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / "places.json.tmp"
+    tmp.write_text(json.dumps(d, indent=1))
+    tmp.replace(STATE / "places.json")   # atomic: a crash never truncates it
+
+
+def show_places():
+    places = load_places()
+    if not places:
+        say(c("muted", "no saved places yet"))
+        return
+    rows = sorted(places.values(), key=lambda r: r.get("ts", 0), reverse=True)
+    say(f"{c('iris', '❀')} {c('text', 'where you left off')}")
+    for r in rows:
+        pct = 100 * (r.get("stop", 0) + 1) / max(1, r.get("total", 1))
+        page = r.get("page", 0) + 1
+        pages = r.get("pages", 0)
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(r.get("ts", 0)))
+        gone = "" if Path(r.get("src", "")).exists() else c("love", "  (file moved)")
+        name = r.get("name", "?")[:52]
+        say(f"  {c('gold', f'{pct:5.1f}%')}  {c('text', f'{name:<52}')}"
+            f"  {c('muted', f'page {page}/{pages}')}  {c('muted', when)}{gone}")
+
+
+# ── borrow zbook's extraction and panel detection ───────────────────────────
+def find_zbook():
+    """zbook beside comx (a clone or an install), then PATH, then ~/.local/bin."""
+    here = Path(__file__).resolve().parent / "zbook"
+    on_path = shutil.which("zbook")
+    for cand in (here, Path(on_path) if on_path else None, ZBOOK):
+        if cand and cand.is_file():
+            return cand
+    return None
+
+
+def load_zbook():
+    zbook = find_zbook()
+    if zbook is None:
+        die("zbook not found beside comx, on PATH, or in ~/.local/bin"
+            " — comx reuses its panel detection")
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    spec = importlib.util.spec_from_loader("zbook", SourceFileLoader("zbook", str(zbook)))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ZB = None
+
+
+def _index_page(job):
+    """Worker: panel boxes for one page. Returns (i, [w,h], [boxes])."""
+    i, path, rtl, whole = job
+    from PIL import Image, ImageOps
+    try:
+        img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    except Exception:
+        return i, None, []
+    w, h = img.size
+    boxes = [[0, 0, w, h]] if whole else [list(b) for b in ZB.find_panels(img, rtl=rtl)]
+    return i, [w, h], boxes
+
+
+def build_index(src: Path, rtl=False, whole=False):
+    """Extract the comic once and index every panel; both are cached."""
+    global ZB
+    ZB = load_zbook()
+    CACHE.mkdir(parents=True, exist_ok=True)
+    key = comic_id(src, "comx", rtl, whole)
+    idx_file = CACHE / f"{key}.json"
+    pages_dir = CACHE / f"{key}-pages"
+
+    if idx_file.exists() and pages_dir.exists():
+        data = json.loads(idx_file.read_text())
+        if all(Path(p["file"]).exists() for p in data["pages"][:3]):
+            return data
+
+    if src.is_dir():
+        files = sorted((p for p in src.rglob("*")
+                        if p.is_file() and p.suffix.lower() in ZB.IMAGE), key=ZB.natkey)
+    else:
+        say(f"{c('iris', '❀')} unpacking {c('text', src.name)} "
+            f"{c('muted', '(once — then it is cached)')}")
+        shutil.rmtree(pages_dir, ignore_errors=True)
+        files = ZB.extract_comic(src, pages_dir)
+    if not files:
+        die(f"no images found in {src.name}")
+
+    say(f"{c('iris', '❀')} indexing {c('gold', str(len(files)))} pages"
+        + (c("muted", "  (right-to-left)") if rtl else ""))
+    jobs = [(i, str(f), rtl, whole) for i, f in enumerate(files)]
+    out = {}
+    try:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 2)),
+                                 mp_context=mp.get_context("fork")) as ex:
+            futs = [ex.submit(_index_page, j) for j in jobs]
+            for n, fu in enumerate(as_completed(futs), 1):
+                i, size, boxes = fu.result()
+                out[i] = (size, boxes)
+                progress(n, len(futs), "panels")
+    except Exception as e:
+        # The pool needs to pickle the worker by module name, which fails when
+        # comx is loaded as a library rather than run as a script. Indexing is
+        # only ~0.1s a page, so falling back to serial is a real answer.
+        progress_done()
+        say(f"{c('muted', f'(parallel indexing unavailable: {type(e).__name__} — using one core)')}")
+        out = {}
+        for n, j in enumerate(jobs, 1):
+            i, size, boxes = _index_page(j)
+            out[i] = (size, boxes)
+            progress(n, len(jobs), "panels")
+    progress_done()
+
+    pages = []
+    for i, f in enumerate(files):
+        size, boxes = out.get(i, (None, []))
+        if not size:
+            continue
+        pages.append({"file": str(f), "w": size[0], "h": size[1], "panels": boxes})
+    total = sum(len(p["panels"]) for p in pages)
+    say(f"{c('foam', '✔')} {c('gold', str(total))} panels "
+        f"{c('muted', f'from {len(pages)} pages · {total / max(1, len(pages)):.1f} per page')}")
+    data = {"src": str(src), "rtl": rtl, "whole": whole, "pages": pages}
+    idx_file.write_text(json.dumps(data))
+    return data
+
+
+# ── the reader ──────────────────────────────────────────────────────────────
+def run_gui(data, args):
+    from PyQt6.QtCore import (Qt, QRectF, QVariantAnimation, QEasingCurve,
+                              QTimer, QPointF)
+    from PyQt6.QtGui import (QPixmap, QPainter, QColor, QGuiApplication,
+                             QPainterPath)
+    from PyQt6.QtWidgets import (QApplication, QGraphicsScene, QGraphicsView,
+                                 QGraphicsPixmapItem, QLabel, QInputDialog)
+
+    pages = data["pages"]
+    stops = [(pi, tuple(b)) for pi, p in enumerate(pages) for b in p["panels"]]
+    if not stops:
+        die("no panels to show")
+
+    pkey = place_key(Path(data["src"]))
+    start, resumed = 0, None
+    if not args.restart:
+        rec = load_places().get(pkey)
+        # Stored as page + panel-within-page, not a flat index, so a re-index
+        # or a --rtl run still lands you in the right place. A finished comic
+        # starts over.
+        if rec and rec.get("stop", 0) < rec.get("total", 1) - 1:
+            want = rec.get("page", 0)
+            here = [j for j, (pi, _) in enumerate(stops) if pi == want]
+            if here:
+                start = here[min(rec.get("panel", 0), len(here) - 1)]
+                resumed = want + 1
+    saved_marks = (load_places().get(pkey) or {}).get("marks", {})
+
+    class Reader(QGraphicsView):
+        def __init__(self):
+            super().__init__()
+            self.scene_ = QGraphicsScene(self)
+            self.setScene(self.scene_)
+            self.item = QGraphicsPixmapItem()
+            self.item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            self.scene_.addItem(self.item)
+            self.setRenderHints(QPainter.RenderHint.Antialiasing
+                                | QPainter.RenderHint.SmoothPixmapTransform)
+            self.setBackgroundBrush(QColor(HEX["base"]))
+            self.setFrameShape(QGraphicsView.Shape.NoFrame)
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setWindowTitle(f"comx — {Path(data['src']).name}")
+
+            self.i = 0
+            self.page = -1
+            self.cache = {}
+            self.duration = max(60, int(args.speed))
+            self.autoplay = args.auto > 0
+            self.dwell = max(0.4, args.auto or 2.5)
+            self.drift = args.drift
+            self.show_status = True
+            self.context = args.context
+            self.whole_view = False
+            self.cur = QRectF()
+
+            self.anim = QVariantAnimation(self)
+            self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+            self.anim.valueChanged.connect(self._camera)
+            self.anim.finished.connect(self._settled)
+
+            self.hud = QLabel(self)
+            self.hud.setStyleSheet(
+                f"color:{HEX['text']}; background:rgba(31,29,46,200);"
+                f"border:1px solid {HEX['muted']}; border-radius:6px;"
+                f"padding:6px 10px; font-family:'DM Mono',monospace; font-size:12px;")
+            self.hud.move(18, 18)
+
+            self.flash = ""
+            self.count = ""        # vim count prefix: 12l, 30G
+            self.pending = ""      # waiting for a second key: g, m, '
+            self.marks = {}        # a-z -> stop index, persisted with the place
+            self.help = None
+            self.save_timer = QTimer(self)
+            self.save_timer.setSingleShot(True)
+            self.save_timer.timeout.connect(self.save_place)
+
+            self.auto_timer = QTimer(self)
+            self.auto_timer.timeout.connect(lambda: self.go(1))
+            self.drift_timer = QTimer(self)
+            self.drift_timer.timeout.connect(self._drift_tick)
+            self.drift_t = 0.0
+            self.drift_base = QRectF()
+
+        # ── camera ──
+        def _camera(self, rect):
+            self.cur = rect
+            self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
+            self.viewport().update()   # the mask follows the camera
+
+        def _target(self, stop):
+            _, (x0, y0, x1, y1) = stop
+            r = QRectF(x0, y0, x1 - x0, y1 - y0)
+            m = 0.03 * min(r.width(), r.height())
+            return r.adjusted(-m, -m, m, m)
+
+        def _pixmap(self, pi):
+            if pi not in self.cache:
+                pm = QPixmap(pages[pi]["file"])
+                self.cache[pi] = pm
+                for k in [k for k in self.cache if abs(k - pi) > 2]:
+                    del self.cache[k]
+            return self.cache[pi]
+
+        def show_stop(self, i, animate=True):
+            i = max(0, min(len(stops) - 1, i))
+            self.whole_view = False
+            self.i = i
+            pi, _ = stops[i]
+            target = self._target(stops[i])
+            self.anim.stop()
+            self.drift_timer.stop()
+            if pi != self.page:
+                # New page: swap the plate and land straight on the panel.
+                self.page = pi
+                pm = self._pixmap(pi)
+                self.item.setPixmap(pm)
+                self.scene_.setSceneRect(QRectF(pm.rect()))
+                self.item.setOpacity(0.0)
+                # Held on self, and pinned to 1.0 when it ends: a fade that
+                # never runs must not leave the page invisible.
+                self.fade = QVariantAnimation(self)
+                self.fade.setStartValue(0.0)
+                self.fade.setEndValue(1.0)
+                self.fade.setDuration(self.duration)
+                self.fade.valueChanged.connect(self.item.setOpacity)
+                self.fade.finished.connect(lambda: self.item.setOpacity(1.0))
+                self.fade.start()
+                self._camera(target)
+                self._settled()
+            elif animate and not self.cur.isNull():
+                self.anim.setStartValue(self.cur)
+                self.anim.setEndValue(target)
+                self.anim.setDuration(self.duration)
+                self.anim.start()
+            else:
+                self._camera(target)
+                self._settled()
+            self._hud()
+            self.save_timer.start(1200)
+
+        def save_place(self):
+            pi, _ = stops[self.i]
+            k = sum(1 for j in range(self.i + 1) if stops[j][0] == pi) - 1
+            places = load_places()
+            places[pkey] = {"stop": self.i, "page": pi, "panel": k,
+                            "total": len(stops), "pages": len(pages),
+                            "src": data["src"], "name": Path(data["src"]).name,
+                            "marks": {m: v for m, v in self.marks.items()},
+                            "ts": int(time.time())}
+            try:
+                write_places(places)
+            except OSError:
+                pass
+
+        def closeEvent(self, e):
+            self.save_place()
+            super().closeEvent(e)
+
+        def _settled(self):
+            if self.autoplay:
+                self.auto_timer.start(int(self.dwell * 1000))
+            if self.drift:
+                self.drift_base = QRectF(self.cur)
+                self.drift_t = 0.0
+                self.drift_timer.start(33)
+
+        def _drift_tick(self):
+            # A slow breathing push-in, so a held panel is never quite static.
+            self.drift_t += 0.033
+            k = 1.0 - 0.035 * (1 - pow(2.718, -self.drift_t / 3.0))
+            b = self.drift_base
+            w, h = b.width() * k, b.height() * k
+            self.fitInView(QRectF(b.center().x() - w / 2, b.center().y() - h / 2,
+                                  w, h), Qt.AspectRatioMode.KeepAspectRatio)
+
+        def go(self, d):
+            if self.i + d >= len(stops) or self.i + d < 0:
+                self.auto_timer.stop()
+                return
+            self.show_stop(self.i + d)
+
+        def go_page(self, d):
+            pi, _ = stops[self.i]
+            want = max(0, min(len(pages) - 1, pi + d))
+            for j, (p, _) in enumerate(stops):
+                if p == want:
+                    self.show_stop(j)
+                    return
+
+        def page_span(self):
+            """(first, last) stop index of the page we are on."""
+            pi, _ = stops[self.i]
+            here = [j for j, (p_, _) in enumerate(stops) if p_ == pi]
+            return here[0], here[-1]
+
+        def goto_page(self, page):
+            page = max(0, min(len(pages) - 1, page))
+            for j, (p_, _) in enumerate(stops):
+                if p_ == page:
+                    self.show_stop(j)
+                    return
+
+        def toggle_help(self):
+            if self.help is not None:
+                self.help.deleteLater()
+                self.help = None
+                return
+            rows = [
+                ("h  l", "previous / next panel"),
+                ("j  k", "next / previous page"),
+                ("C-d  C-u", "ten pages forward / back"),
+                ("0  $", "first / last panel of this page"),
+                ("gg  G", "first panel / last panel"),
+                ("30G  :", "go to page 30  ·  go to page (prompt)"),
+                ("12l", "count prefix works on every motion"),
+                ("ma  'a", "set mark a  ·  jump to mark a (saved)"),
+                ("o", "pull back to the whole page"),
+                ("a  +  -", "autoplay  ·  dwell shorter / longer"),
+                ("d", "drift (slow push-in)"),
+                ("r", "flip reading order"),
+                ("i  ?", "hide readout  ·  this help"),
+                ("f", "fullscreen"),
+                ("q  ZZ", "quit — your place is saved"),
+            ]
+            body = "\n".join(f"{k:<12}{v}" for k, v in rows)
+            self.help = QLabel(f"comx — vim keys\n\n{body}", self)
+            self.help.setStyleSheet(
+                f"color:{HEX['text']}; background:rgba(31,29,46,238);"
+                f"border:1px solid {HEX['iris']}; border-radius:8px;"
+                f"padding:18px 22px; font-family:'DM Mono',monospace; font-size:13px;")
+            self.help.adjustSize()
+            self.help.move(max(12, (self.width() - self.help.width()) // 2),
+                           max(12, (self.height() - self.help.height()) // 2))
+            self.help.show()
+
+        def whole_page(self):
+            pm = self._pixmap(self.page)
+            self.anim.stop()
+            self.drift_timer.stop()
+            self.whole_view = True
+            self.anim.setStartValue(self.cur)
+            self.anim.setEndValue(QRectF(pm.rect()))
+            self.anim.setDuration(self.duration)
+            self.anim.start()
+
+        def _hud(self):
+            if not self.show_status:
+                self.hud.hide()
+                return
+            pi, _ = stops[self.i]
+            n = len(pages[pi]["panels"])
+            k = sum(1 for j in range(self.i + 1) if stops[j][0] == pi)
+            flags = []
+            if self.autoplay:
+                flags.append(f"auto {self.dwell:g}s")
+            if self.drift:
+                flags.append("drift")
+            if data["rtl"]:
+                flags.append("RTL")
+            if self.flash:
+                flags.insert(0, self.flash)
+            pend = self.pending + self.count
+            if pend:
+                flags.append(pend)
+            tail = ("  ·  " + " · ".join(flags)) if flags else ""
+            self.hud.setText(f"page {pi + 1}/{len(pages)}   panel {k}/{n}"
+                             f"   {self.i + 1}/{len(stops)}{tail}")
+            self.hud.adjustSize()
+            self.hud.show()
+
+        def drawForeground(self, painter, rect):
+            # fitInView only *fits* the panel in the viewport, so the rest of
+            # the page stays visible around it and you can read ahead. Paint
+            # over everything outside the live camera rect: the panel is then
+            # alone on the base colour, and the mask pans with the camera.
+            if self.cur.isNull() or self.whole_view:
+                return
+            outer = QPainterPath()
+            outer.addRect(rect)
+            inner = QPainterPath()
+            inner.addRect(self.cur)
+            painter.save()
+            if self.context:
+                painter.setOpacity(0.80)
+            painter.fillPath(outer.subtracted(inner), QColor(HEX["base"]))
+            painter.restore()
+
+        def resizeEvent(self, e):
+            super().resizeEvent(e)
+            if self.help is not None:
+                self.help.move(max(12, (self.width() - self.help.width()) // 2),
+                               max(12, (self.height() - self.help.height()) // 2))
+            if not self.cur.isNull():
+                self.fitInView(self.cur, Qt.AspectRatioMode.KeepAspectRatio)
+
+        def keyPressEvent(self, e):
+            nonlocal stops
+            k, txt = e.key(), e.text()
+            ctrl = e.modifiers() & Qt.KeyboardModifier.ControlModifier
+
+            # ── pending operators: ma / 'a / gg / ZZ ──
+            if self.pending in ("m", "'") and txt.isalpha():
+                op, self.pending = self.pending, ""
+                if op == "m":
+                    self.marks[txt] = self.i
+                    self.flash = f"mark {txt}"
+                    self.save_place()
+                    QTimer.singleShot(1500, lambda: (setattr(self, "flash", ""), self._hud()))
+                elif txt in self.marks:
+                    self.show_stop(self.marks[txt])
+                else:
+                    self.flash = f"no mark {txt}"
+                    QTimer.singleShot(1500, lambda: (setattr(self, "flash", ""), self._hud()))
+                self._hud()
+                return
+            if self.pending == "g":
+                self.pending = ""
+                if txt == "g":
+                    self.show_stop(0)
+                self._hud()
+                return
+            if self.pending == "Z":
+                self.pending = ""
+                if txt == "Z":
+                    self.close()
+                return
+            self.pending = ""
+
+            # ── count prefix: a bare 0 is a motion, 0 after a digit is a digit ──
+            if txt.isdigit() and not (txt == "0" and not self.count):
+                self.count += txt
+                self._hud()
+                return
+            n = int(self.count) if self.count else 0
+            self.count = ""
+            cnt = n or 1
+
+            if k == Qt.Key.Key_Escape:
+                if self.help is not None:
+                    self.toggle_help()
+                else:
+                    self.close()
+            elif txt == "q":
+                self.close()
+            elif txt == "Z":
+                self.pending = "Z"
+            # ── motions ──
+            elif ctrl and k == Qt.Key.Key_D:
+                self.go_page(n or 10)
+            elif ctrl and k == Qt.Key.Key_U:
+                self.go_page(-(n or 10))
+            elif txt == "l" or k in (Qt.Key.Key_Space, Qt.Key.Key_Right) or txt == "n":
+                self.go(cnt)
+            elif txt == "h" or k in (Qt.Key.Key_Backspace, Qt.Key.Key_Left) or txt == "p":
+                self.go(-cnt)
+            elif txt == "j" or k == Qt.Key.Key_Down:
+                self.go_page(cnt)
+            elif txt == "k" or k == Qt.Key.Key_Up:
+                self.go_page(-cnt)
+            elif txt == "0" or k == Qt.Key.Key_Home:
+                self.show_stop(self.page_span()[0])
+            elif txt == "$" or k == Qt.Key.Key_End:
+                self.show_stop(self.page_span()[1])
+            elif txt == "g":
+                self.pending = "g"
+                self._hud()
+            elif txt == "G":
+                self.goto_page(n - 1) if n else self.show_stop(len(stops) - 1)
+            elif txt == ":":
+                num, ok = QInputDialog.getInt(self, "Go to page", "Page:",
+                                              stops[self.i][0] + 1, 1, len(pages))
+                if ok:
+                    self.goto_page(num - 1)
+            elif txt == "m":
+                self.pending = "m"
+                self._hud()
+            elif txt == "'":
+                self.pending = "'"
+                self._hud()
+            # ── toggles ──
+            elif txt == "?":
+                self.toggle_help()
+            elif txt == "o":
+                self.whole_page()
+            elif txt == "a":
+                self.autoplay = not self.autoplay
+                self.auto_timer.stop()
+                if self.autoplay:
+                    self.auto_timer.start(int(self.dwell * 1000))
+                self._hud()
+            elif txt == "d":
+                self.drift = not self.drift
+                self.drift_timer.stop()
+                if self.drift:
+                    self._settled()
+                else:
+                    self._camera(self.cur)
+                self._hud()
+            elif txt == "i":
+                self.show_status = not self.show_status
+                self._hud()
+            elif txt == "f":
+                self.setWindowState(self.windowState()
+                                    ^ Qt.WindowState.WindowFullScreen)
+            elif txt in ("+", "="):
+                self.dwell = max(0.4, self.dwell - 0.5)
+                self._hud()
+            elif txt == "-":
+                self.dwell += 0.5
+                self._hud()
+            elif txt == "r":
+                data["rtl"] = not data["rtl"]
+                for pg in pages:
+                    rows = {}
+                    for b in pg["panels"]:
+                        rows.setdefault(round(b[1] / 40), []).append(b)
+                    pg["panels"] = [b for rr in sorted(rows)
+                                    for b in sorted(rows[rr], key=lambda b: b[0],
+                                                    reverse=data["rtl"])]
+                stops = [(pi, tuple(b)) for pi, pg in enumerate(pages) for b in pg["panels"]]
+                self.show_stop(self.i, animate=False)
+            else:
+                super().keyPressEvent(e)
+
+    app = QApplication(sys.argv[:1])
+    r = Reader()
+    r.marks = {m: v for m, v in saved_marks.items() if isinstance(v, int)}
+    if args.windowed:
+        r.resize(1200, 900)
+        r.show()
+    else:
+        r.showFullScreen()
+    if resumed:
+        r.flash = f"resumed p{resumed}"
+        QTimer.singleShot(5000, lambda: (setattr(r, "flash", ""), r._hud()))
+        say(f"{c('foam', '❀')} resuming at page {c('gold', str(resumed))}"
+            f" {c('muted', '(comx --restart to start over)')}")
+    r.show_stop(start, animate=False)
+    return app.exec()
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="comx", add_help=False)
+    ap.add_argument("file", nargs="?", type=Path)
+    ap.add_argument("-r", "--rtl", action="store_true")
+    ap.add_argument("-p", "--pages", action="store_true")
+    ap.add_argument("-a", "--auto", type=float, default=0, metavar="SEC")
+    ap.add_argument("-d", "--drift", action="store_true")
+    ap.add_argument("-s", "--speed", type=int, default=420, metavar="MS",
+                    help="transition length in ms (default 420)")
+    ap.add_argument("-w", "--windowed", action="store_true")
+    ap.add_argument("--context", action="store_true",
+                    help="dim the rest of the page instead of hiding it")
+    ap.add_argument("-R", "--restart", action="store_true",
+                    help="ignore the saved place and start from page one")
+    ap.add_argument("--places", action="store_true",
+                    help="list where you left off in every comic")
+    ap.add_argument("--index", action="store_true", help="build the index and exit")
+    ap.add_argument("--clean", action="store_true")
+    ap.add_argument("-h", "--help", action="store_true")
+    args = ap.parse_args()
+
+    if args.places:
+        show_places()
+        sys.exit(0)
+    if args.help or (not args.file and not args.clean):
+        say(__doc__.strip())
+        sys.exit(0)
+    if args.clean:
+        n = len(list(CACHE.glob("*"))) if CACHE.exists() else 0
+        shutil.rmtree(CACHE, ignore_errors=True)
+        say(f"{c('foam', '✔')} cleared {c('gold', str(n))} cached item(s)"
+            f" {c('muted', '— saved places kept (comx --places)')}")
+        sys.exit(0)
+    if not args.file.exists():
+        die(f"no such file: {args.file}")
+
+    data = build_index(args.file, rtl=args.rtl, whole=args.pages)
+    if args.index:
+        sys.exit(0)
+    try:
+        import PyQt6  # noqa: F401
+    except ImportError:
+        die("comx needs PyQt6 (pacman -S python-pyqt6)")
+    sys.exit(run_gui(data, args))
+
+
+if __name__ == "__main__":
+    main()

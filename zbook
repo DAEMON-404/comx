@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""
+zbook — read EPUB, other ebook formats, and comics in zathura.
+
+This zathura uses the *poppler* backend, which reads PDF/PS/DjVu/CBZ but has
+no idea what an EPUB is.  Swapping to the MuPDF backend would fix that but
+would also re-render every PDF you own through a different engine, so zbook
+does not swap anything: it side-loads the MuPDF plugin from a private
+directory (~/.local/lib/zathura-books) that is passed to zathura with `-p`
+ONLY when a book format is opened.  PDFs are untouched.
+
+  zbook book.epub           EPUB / FB2 / XPS / MOBI  -> zathura + MuPDF plugin
+  zbook book.azw3           anything else            -> calibre converts first
+  zbook comic.cbz           comic  -> ONE PANEL PER PAGE (guided view)
+  zbook --pages comic.cbz   comic  -> whole pages instead of panels
+  zbook --rtl manga.cbz     panels ordered right-to-left
+  zbook --setup             install / refresh the MuPDF plugin
+  zbook --clean             empty the conversion cache
+
+Panel mode needs no comic-specific database: each page is segmented by
+recursive XY-cut (find the gutters that run clean across the page, split
+there, recurse) and every panel becomes one PDF page, so Space walks the
+comic panel by panel and `best-fit` blows each panel up to fill the window.
+"""
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+PLUGIN_DIR = HOME / ".local" / "lib" / "zathura-books"
+PLUGIN_SO = PLUGIN_DIR / "libpdf-mupdf.so"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "zbook"
+PKG = "zathura-pdf-mupdf"
+
+# Formats the side-loaded MuPDF plugin opens directly.
+NATIVE = {".epub", ".fb2", ".xps", ".oxps", ".mobi"}
+# Comics: extracted and re-paginated into panels (or handed to the cb plugin).
+COMIC = {".cbz", ".cbr", ".cb7", ".cbt", ".cba"}
+# Already fine in the stock zathura.
+DIRECT = {".pdf", ".ps", ".eps", ".djvu", ".djv"}
+# Everything else calibre knows how to turn into an EPUB.
+CONVERT = {".azw", ".azw3", ".azw4", ".kfx", ".lit", ".prc", ".pdb", ".rb",
+           ".lrf", ".snb", ".chm", ".htmlz", ".txtz", ".fb2z", ".kepub",
+           ".odt", ".docx", ".doc", ".rtf", ".html", ".htm", ".md", ".txt"}
+IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif"}
+
+# ── Rosé Pine ───────────────────────────────────────────────────────────────
+_P = {"love": "235;111;146", "gold": "246;193;119", "rose": "235;188;186",
+      "pine": "49;116;143", "foam": "156;207;216", "iris": "196;167;231",
+      "text": "224;222;244", "muted": "110;106;134"}
+
+
+def c(name, s):
+    if not sys.stderr.isatty():
+        return s
+    return f"\033[38;2;{_P[name]}m{s}\033[0m"
+
+
+def say(s):
+    print(s, file=sys.stderr)
+
+
+def die(s, code=1):
+    say(f"{c('love', '✘')} {s}")
+    sys.exit(code)
+
+
+def term_width(default=80):
+    # COLUMNS is exported for starship and goes stale after a tiling resize,
+    # so ask the terminal itself on every draw.
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns
+    except OSError:
+        return default
+
+
+def progress(done, total, label):
+    if not sys.stderr.isatty():
+        return
+    w = max(20, min(40, term_width() - len(label) - 24))
+    fill = int(w * done / max(1, total))
+    bar = "━" * fill + c("muted", "━" * (w - fill))
+    line = f"\r  {c('iris', label)} {c('gold', bar)} {done}/{total}"
+    sys.stderr.write(line[: term_width() + 40] + "\033[K")
+    sys.stderr.flush()
+
+
+def progress_done():
+    if sys.stderr.isatty():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+
+def natkey(s):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", str(s))]
+
+
+def cache_key(path: Path, *extra):
+    st = path.stat()
+    h = hashlib.sha1()
+    h.update(str(path.resolve()).encode())
+    h.update(f"{st.st_mtime_ns}:{st.st_size}".encode())
+    for e in extra:
+        h.update(str(e).encode())
+    return h.hexdigest()[:16]
+
+
+# ── the side-loaded MuPDF plugin ────────────────────────────────────────────
+def plugin_broken():
+    """Return a reason string if the plugin can't be used, else None."""
+    if not PLUGIN_SO.exists():
+        return "not installed"
+    try:
+        out = subprocess.run(["ldd", str(PLUGIN_SO)], capture_output=True,
+                             text=True, timeout=10).stdout
+    except Exception:
+        return None
+    missing = [l.split("=>")[0].strip() for l in out.splitlines() if "not found" in l]
+    if missing:
+        return "missing libraries: " + ", ".join(missing)
+    return None
+
+
+def setup(quiet=False):
+    """Extract libpdf-mupdf.so out of the repo package without installing it."""
+    if not quiet:
+        say(f"{c('foam', '❀')} installing the MuPDF plugin into {c('muted', str(PLUGIN_DIR))}")
+    pkgs = sorted(Path("/var/cache/pacman/pkg").glob(f"{PKG}-*.pkg.tar.*"),
+                  key=lambda p: p.stat().st_mtime)
+    pkgs = [p for p in pkgs if not p.name.endswith(".sig")]
+    if not pkgs:
+        if not quiet:
+            say(f"{c('gold', '›')} package not in the pacman cache, downloading it")
+        r = subprocess.run(["sudo", "-n", "pacman", "-Sw", "--noconfirm", PKG],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            say(f"{c('gold', '!')} could not download {PKG} without a password.")
+            say(f"  run: {c('foam', f'sudo pacman -S --needed libmupdf gumbo-parser && sudo pacman -Sw {PKG}')}")
+            say(f"  then: {c('foam', 'zbook --setup')}")
+            return False
+        pkgs = sorted(Path("/var/cache/pacman/pkg").glob(f"{PKG}-*.pkg.tar.*"),
+                      key=lambda p: p.stat().st_mtime)
+        pkgs = [p for p in pkgs if not p.name.endswith(".sig")]
+    if not pkgs:
+        return False
+    pkg = pkgs[-1]
+    PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE / "_setup"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["bsdtar", "-xf", str(pkg), "-C", str(tmp),
+                        "usr/lib/zathura/libpdf-mupdf.so"],
+                       capture_output=True, text=True)
+    src = tmp / "usr/lib/zathura/libpdf-mupdf.so"
+    if r.returncode != 0 or not src.exists():
+        say(f"{c('love', '✘')} could not extract the plugin from {pkg.name}")
+        return False
+    shutil.copy2(src, PLUGIN_SO)
+    shutil.rmtree(tmp, ignore_errors=True)
+    why = plugin_broken()
+    if why:
+        say(f"{c('love', '✘')} plugin installed but unusable — {why}")
+        say(f"  run: {c('foam', 'sudo pacman -S --needed libmupdf gumbo-parser')}")
+        return False
+    if not quiet:
+        say(f"{c('foam', '✔')} {c('text', 'MuPDF plugin ready')} "
+            f"{c('muted', '(poppler still handles your PDFs)')}")
+    return True
+
+
+def ensure_plugin():
+    why = plugin_broken()
+    if why is None:
+        return True
+    return setup(quiet=True)
+
+
+# ── conversion via calibre ──────────────────────────────────────────────────
+def ebook_convert(src: Path, out: Path):
+    if not shutil.which("ebook-convert"):
+        die("calibre's ebook-convert is not installed (pacman -S calibre)")
+    say(f"{c('iris', '❀')} converting {c('text', src.name)} → {out.suffix[1:]} "
+        f"{c('muted', '(calibre, cached)')}")
+    r = subprocess.run(["ebook-convert", str(src), str(out)],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not out.exists():
+        tail = (r.stderr or r.stdout).strip().splitlines()[-6:]
+        die("ebook-convert failed:\n  " + "\n  ".join(tail))
+
+
+def converted(src: Path, fmt="epub") -> Path:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    out = CACHE / f"{cache_key(src, fmt)}-{re.sub(r'[^A-Za-z0-9._-]', '_', src.stem)[:60]}.{fmt}"
+    if not out.exists():
+        ebook_convert(src, out)
+    return out
+
+
+# ── comics: extraction ──────────────────────────────────────────────────────
+def extract_comic(src: Path, dest: Path):
+    dest.mkdir(parents=True, exist_ok=True)
+    for cmd in (["bsdtar", "-xf", str(src), "-C", str(dest)],
+                ["7z", "x", "-y", f"-o{dest}", str(src)]):
+        if not shutil.which(cmd[0]):
+            continue
+        if subprocess.run(cmd, capture_output=True).returncode == 0:
+            break
+    else:
+        die(f"could not extract {src.name} (need bsdtar or 7z)")
+    pages = [p for p in dest.rglob("*")
+             if p.is_file() and p.suffix.lower() in IMAGE
+             and "__MACOSX" not in p.parts and not p.name.startswith(".")]
+    return sorted(pages, key=natkey)
+
+
+# ── comics: panel detection (recursive XY-cut) ──────────────────────────────
+def _spans(profile, gutter):
+    """Content runs in a boolean profile, separated by >= `gutter` blank lines."""
+    import numpy as np
+    idx = np.flatnonzero(profile)
+    if idx.size == 0:
+        return []
+    out, start, prev = [], int(idx[0]), int(idx[0])
+    for i in idx[1:]:
+        i = int(i)
+        if i - prev - 1 >= gutter:
+            out.append((start, prev + 1))
+            start = i
+        prev = i
+    out.append((start, prev + 1))
+    return out
+
+
+def _cut(mask, box, gutter, rtl, depth=0):
+    """Split a region on whichever axis has clean gutters, recurse, return leaves."""
+    import numpy as np
+    x0, y0, x1, y1 = box
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return []
+    sub = mask[y0:y1, x0:x1]
+    h, w = sub.shape
+    # Trim blank margins first so the box hugs its content.
+    rmin = max(2, int(0.006 * w))
+    cmin = max(2, int(0.006 * h))
+    rows = sub.sum(axis=1) > rmin
+    cols = sub.sum(axis=0) > cmin
+    r = np.flatnonzero(rows)
+    cc = np.flatnonzero(cols)
+    if r.size == 0 or cc.size == 0:
+        return []
+    y0, y1 = y0 + int(r[0]), y0 + int(r[-1]) + 1
+    x0, x1 = x0 + int(cc[0]), x0 + int(cc[-1]) + 1
+    if depth > 8:
+        return [(x0, y0, x1, y1)]
+    sub = mask[y0:y1, x0:x1]
+    h, w = sub.shape
+    rows = sub.sum(axis=1) > max(2, int(0.006 * w))
+    cols = sub.sum(axis=0) > max(2, int(0.006 * h))
+    # Rows first: horizontal bands read top-to-bottom, then columns inside them.
+    rs = _spans(rows, gutter)
+    if len(rs) > 1:
+        out = []
+        for a, b in rs:
+            out += _cut(mask, (x0, y0 + a, x1, y0 + b), gutter, rtl, depth + 1)
+        return out
+    cs = _spans(cols, gutter)
+    if len(cs) > 1:
+        out = []
+        for a, b in (reversed(cs) if rtl else cs):
+            out += _cut(mask, (x0 + a, y0, x0 + b, y1), gutter, rtl, depth + 1)
+        return out
+    return [(x0, y0, x1, y1)]
+
+
+def find_panels(img, rtl=False):
+    """Return panel boxes in reading order, in the image's own pixel coords."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    W, H = img.size
+    scale = min(1.0, 1400 / max(W, H))
+    small = img if scale == 1.0 else img.resize(
+        (max(1, int(W * scale)), max(1, int(H * scale))), Image.BILINEAR)
+    a = np.asarray(small.convert("L"), dtype=np.int16)
+    sh, sw = a.shape
+    # Background = the median of the border ring, so white *and* black pages work.
+    ring = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    bg = int(np.median(ring))
+    mask = (np.abs(a - bg) > 26)
+    gutter = max(5, int(0.012 * min(sh, sw)))
+    boxes = _cut(mask, (0, 0, sw, sh), gutter, rtl)
+
+    page_area = sh * sw
+    boxes = [b for b in boxes if (b[2] - b[0]) * (b[3] - b[1]) >= 0.012 * page_area]
+    # A shredded page (dense text, no real gutters) is better read whole.
+    if not boxes or len(boxes) > 24:
+        return [(0, 0, W, H)]
+    if len(boxes) == 1:
+        return [(0, 0, W, H)]
+    pad = max(2, int(0.006 * min(sh, sw)))
+    inv = 1.0 / scale
+    out = []
+    for x0, y0, x1, y1 in boxes:
+        out.append((
+            max(0, int((x0 - pad) * inv)), max(0, int((y0 - pad) * inv)),
+            min(W, int((x1 + pad) * inv)), min(H, int((y1 + pad) * inv)),
+        ))
+    return out
+
+
+def _panelise_page(job):
+    """Worker: crop one page into panel JPEGs. Returns (index, [paths])."""
+    idx, src, outdir, rtl, whole, max_px, quality = job
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(src)
+        img = ImageOps.exif_transpose(img)
+        img = img.convert("RGB")
+    except Exception:
+        return idx, []
+    boxes = [(0, 0, *img.size)] if whole else find_panels(img, rtl=rtl)
+    paths = []
+    for n, box in enumerate(boxes):
+        p = Path(outdir) / f"{idx:05d}_{n:03d}.jpg"
+        crop = img.crop(box)
+        # Every panel is shown full-window, so pixels beyond max_px are just
+        # disk. A 1000-page comic otherwise lands a multi-GB PDF in the cache.
+        if max_px and max(crop.size) > max_px:
+            r = max_px / max(crop.size)
+            crop = crop.resize((max(1, int(crop.size[0] * r)),
+                                max(1, int(crop.size[1] * r))), Image.LANCZOS)
+        crop.save(p, "JPEG", quality=quality, optimize=True)
+        paths.append(str(p))
+    return idx, paths
+
+
+def panel_pdf(src: Path, rtl=False, overview=False, dry=False,
+              whole=False, max_px=2400, quality=88):
+    """Turn a comic archive into a PDF with one panel per page (cached)."""
+    try:
+        import numpy  # noqa: F401
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        die(f"panel mode needs python-pillow and python-numpy ({e})")
+    if not shutil.which("img2pdf"):
+        die("panel mode needs img2pdf (pacman -S img2pdf)")
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    key = cache_key(src, "panels", rtl, overview, whole, max_px, quality)
+    out = CACHE / f"{key}-{re.sub(r'[^A-Za-z0-9._-]', '_', src.stem)[:60]}.pdf"
+    if out.exists() and not dry:
+        return out
+
+    work = CACHE / f"_w{key}"
+    shutil.rmtree(work, ignore_errors=True)
+    raw = work / "raw"
+    crops = work / "panels"
+    crops.mkdir(parents=True, exist_ok=True)
+
+    if src.is_dir():
+        pages = sorted((p for p in src.rglob("*")
+                        if p.is_file() and p.suffix.lower() in IMAGE), key=natkey)
+    else:
+        pages = extract_comic(src, raw)
+    if not pages:
+        die(f"no images found in {src.name}")
+
+    what = "re-paginating" if whole else "cutting"
+    into = "pages" if whole else "panels"
+    say(f"{c('iris', '❀')} {c('text', src.name)} — {what} "
+        f"{c('gold', str(len(pages)))} pages into {into}"
+        + (c("muted", "  (right-to-left)") if rtl and not whole else ""))
+
+    jobs = []
+    for i, p in enumerate(pages):
+        if whole:
+            jobs.append((i * 1000, p, str(crops), rtl, True, max_px, quality))
+            continue
+        if overview:
+            jobs.append((i * 1000, p, str(crops), rtl, True, max_px, quality))
+        jobs.append((i * 1000 + 1, p, str(crops), rtl, False, max_px, quality))
+
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    results = {}
+    workers = max(1, min(8, (os.cpu_count() or 2)))
+    ctx = mp.get_context("fork")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
+        futs = [ex.submit(_panelise_page, j) for j in jobs]
+        for n, f in enumerate(as_completed(futs), 1):
+            idx, paths = f.result()
+            results[idx] = paths
+            progress(n, len(futs), "panels")
+    progress_done()
+
+    ordered = [p for idx in sorted(results) for p in results[idx]]
+    if not ordered:
+        die(f"no panels came out of {src.name}")
+    say(f"{c('foam', '✔')} {c('gold', str(len(ordered)))} {into} "
+        f"{c('muted', f'from {len(pages)} pages')}")
+
+    if dry:
+        for i, p in enumerate(pages):
+            n = len(results.get(i * 1000 + 1, []))
+            say(f"  {c('muted', f'{i + 1:>4}')} {p.name[:60]:<60} "
+                f"{c('gold', str(n))} panel{'' if n == 1 else 's'}")
+        shutil.rmtree(work, ignore_errors=True)
+        sys.exit(0)
+
+    r = subprocess.run(["img2pdf", "--output", str(out), *ordered],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not out.exists():
+        die("img2pdf failed:\n  " + (r.stderr or r.stdout).strip()[-500:])
+    shutil.rmtree(work, ignore_errors=True)
+    return out
+
+
+def is_rar(path: Path):
+    """RAR is sequential-only in libarchive: zathura's cb plugin has to decode
+    every earlier page to reach page N, so a big .cbr appears to hang. We
+    always unpack those ourselves instead."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(7).startswith(b"Rar!\x1a\x07")
+    except OSError:
+        return False
+
+
+# ── launching ───────────────────────────────────────────────────────────────
+def launch(doc: Path, plugin_dir: Path | None, wait: bool):
+    cmd = ["zathura"]
+    if plugin_dir is not None:
+        cmd += ["-p", str(plugin_dir)]
+    cmd.append(str(doc))
+    if wait:
+        return subprocess.run(cmd).returncode
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         start_new_session=True)
+    # A doc zathura can't parse dies immediately; a real one stays up.
+    try:
+        rc = p.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        return 0
+    if rc != 0:
+        err = (p.stderr.read() or b"").decode(errors="replace").strip()
+        return rc if not err else -1
+    return 0
+
+
+def open_file(path: Path, args):
+    ext = path.suffix.lower()
+
+    if ext in COMIC or path.is_dir():
+        # Whole-page mode can use zathura's own cb plugin for ZIP-based comics
+        # (entries are seekable, so it is instant) but never for RAR.
+        if args.pages and not path.is_dir() and not is_rar(path):
+            return launch(path, None, args.wait)
+        pdf = panel_pdf(path, rtl=args.rtl, overview=args.overview,
+                        dry=args.dry_run, whole=args.pages,
+                        max_px=(0 if args.full_res else args.max_px),
+                        quality=args.quality)
+        return launch(pdf, None, args.wait)
+
+    if ext in DIRECT:
+        return launch(path, None, args.wait)              # poppler, untouched
+
+    if ext in NATIVE:
+        if ensure_plugin():
+            rc = launch(path, PLUGIN_DIR, args.wait)
+            if rc == 0:
+                return 0
+            say(f"{c('gold', '!')} MuPDF could not open {path.name} — converting instead")
+        else:
+            say(f"{c('gold', '!')} MuPDF plugin unavailable — converting instead")
+        return launch(converted(path, "pdf"), None, args.wait)
+
+    if ext in CONVERT:
+        epub = converted(path, "epub")
+        if ensure_plugin():
+            rc = launch(epub, PLUGIN_DIR, args.wait)
+            if rc == 0:
+                return 0
+        return launch(converted(path, "pdf"), None, args.wait)
+
+    die(f"don't know how to open {c('text', path.name)} "
+        f"{c('muted', '(try: zbook --help)')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="zbook", add_help=False,
+        description="Read EPUB, other ebook formats, and comics in zathura.")
+    ap.add_argument("files", nargs="*", type=Path)
+    ap.add_argument("-p", "--pages", action="store_true",
+                    help="comics: whole pages instead of panel by panel")
+    ap.add_argument("-r", "--rtl", action="store_true",
+                    help="comics: right-to-left panel order (manga)")
+    ap.add_argument("-o", "--overview", action="store_true",
+                    help="comics: show the full page before its panels")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="comics: report panels per page, open nothing")
+    ap.add_argument("--max-px", type=int, default=2400, metavar="N",
+                    help="comics: cap each panel's long edge (default 2400)")
+    ap.add_argument("--full-res", action="store_true",
+                    help="comics: no size cap (much larger cache files)")
+    ap.add_argument("--quality", type=int, default=88, metavar="Q",
+                    help="comics: JPEG quality for panels (default 88)")
+    ap.add_argument("-w", "--wait", action="store_true",
+                    help="stay attached until zathura exits")
+    ap.add_argument("--setup", action="store_true", help="install/refresh the MuPDF plugin")
+    ap.add_argument("--clean", action="store_true", help="empty the conversion cache")
+    ap.add_argument("-h", "--help", action="store_true")
+    args = ap.parse_args()
+
+    if args.help or (not args.files and not args.setup and not args.clean):
+        say(__doc__.strip())
+        say("")
+        say(f"  {c('iris', 'in zathura')}  {c('muted', 'Space next · Backspace prev · Tab index · Ctrl+r recolor')}")
+        sys.exit(0)
+    if args.setup:
+        sys.exit(0 if setup() else 1)
+    if args.clean:
+        n = sum(1 for _ in CACHE.glob("*")) if CACHE.exists() else 0
+        shutil.rmtree(CACHE, ignore_errors=True)
+        say(f"{c('foam', '✔')} cleared {c('gold', str(n))} cached item(s) from {c('muted', str(CACHE))}")
+        sys.exit(0)
+
+    rc = 0
+    for f in args.files:
+        if not f.exists():
+            say(f"{c('love', '✘')} no such file: {f}")
+            rc = 1
+            continue
+        rc = open_file(f, args) or rc
+    sys.exit(0 if rc >= 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
